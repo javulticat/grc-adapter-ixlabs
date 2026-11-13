@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -31,11 +30,11 @@ func runtimeOptions(raw json.RawMessage) (RuntimeOptions, error) {
 	}
 	if len(raw) > 0 {
 		if err := decodeStrict(raw, &options); err != nil {
-			return options, invalid("runtime", "invalid runner options")
+			return options, invalid("runtime", "InvalidRuntimeOptions", "invalid runner options")
 		}
 	}
 	if !singleLine(options.Image) || !singleLine(options.JobImage) || !shellUser.MatchString(options.ShellUser) || (options.Executor != "docker" && options.Executor != "shell") {
-		return options, invalid("runtime", "invalid runner runtime settings")
+		return options, invalid("runtime", "InvalidRuntimeOptions", "invalid runner runtime settings")
 	}
 	return options, nil
 }
@@ -43,7 +42,7 @@ func runtimeOptions(raw json.RawMessage) (RuntimeOptions, error) {
 func validateRunner(spec provider.RunnerSpec) error {
 	u, err := url.Parse(spec.GitLabURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !singleLine(spec.Name) || !singleLine(spec.Revision) || spec.Jobs < 1 || spec.Jobs > 64 || !strings.HasPrefix(spec.Token, "glrt-") || !singleLine(spec.Token) {
-		return invalid("runtime", "invalid runner specification")
+		return invalid("runtime", "InvalidRunnerSpec", "invalid runner specification")
 	}
 	return nil
 }
@@ -74,7 +73,7 @@ func (p *Provider) Healthy(ctx context.Context, id string, raw json.RawMessage, 
 	if code == 10 {
 		return false, nil
 	}
-	return false, errors.New("runner health or ownership check failed")
+	return false, toolExitError("run_shell_command", "RunnerHealth", code, "runner health or ownership check failed")
 }
 
 func (p *Provider) Drain(ctx context.Context, id string, raw json.RawMessage, owner string) (bool, error) {
@@ -97,7 +96,7 @@ exit 10`))
 	if code == 10 {
 		return false, nil
 	}
-	return false, errors.New("runner drain failed; resource remains reserved")
+	return false, toolExitError("run_shell_command", "RunnerDrain", code, "runner drain failed; resource remains reserved")
 }
 
 func runnerConfig(spec provider.RunnerSpec) ([]byte, error) {
@@ -140,14 +139,14 @@ exit 0`))
 		return true, nil
 	}
 	if code != 10 {
-		return false, errors.New("runner health check failed")
+		return false, toolExitError("run_shell_command", "RunnerHealthCheck", code, "runner health check failed")
 	}
 	code, err = p.command(ctx, id, options.Machine, imageAvailabilityCommand(runtime.Image))
 	if err != nil {
 		return false, err
 	}
 	if code != 0 && code != 10 {
-		return false, errors.New("runner image inspection failed; inspect the provider resource")
+		return false, toolExitError("run_shell_command", "RunnerImageInspection", code, "runner image inspection failed; inspect the provider resource")
 	}
 	if code == 10 && options.ImagePullTask != "" {
 		var result struct {
@@ -169,19 +168,20 @@ exit 0`))
 			switch task.Status {
 			case "success", "succeeded":
 				completed = true
-			case "completed":
+			case "completed", "failed", "error":
 				if task.ExitCode != nil && *task.ExitCode != 0 {
-					return false, errors.New("runner image pull failed; inspect the provider task")
+					return false, toolExitError("get_play_tasks", "ImagePull", *task.ExitCode, "runner image pull failed; inspect the provider task")
+				}
+				if task.Status != "completed" {
+					return false, toolResultError("get_play_tasks", "ImagePullFailed", "runner image pull failed; inspect the provider task")
 				}
 				completed = true
-			case "failed", "error":
-				return false, errors.New("runner image pull failed; inspect the provider task")
 			default:
 				return false, nil
 			}
 		}
 		if !completed {
-			return false, errors.New("expected runner image pull task is missing; inspect the template and image_pull_task option")
+			return false, toolResultError("get_play_tasks", "ImagePullTaskMissing", "expected runner image pull task is missing; inspect the template and image_pull_task option")
 		}
 	}
 	if code == 10 {
@@ -193,19 +193,19 @@ exit 0`))
 			return false, nil
 		}
 		if code != 0 {
-			return false, errors.New("runner image preparation failed; inspect the provider resource")
+			return false, toolExitError("run_shell_command", "RunnerImagePreparation", code, "runner image preparation failed; inspect the provider resource")
 		}
 	}
 	data, err := runnerConfig(spec)
 	if err != nil {
-		return false, errors.New("could not encode runner configuration")
+		return false, diagnosticError(provider.Transient, "could not encode runner configuration", provider.Diagnostic{Operation: "runner_config", Code: "ConfigurationEncodingFailed"})
 	}
 	code, err = p.command(ctx, id, options.Machine, "set -eu\nmkdir -p /opt/gitlab-runner-controller/config\nchmod 700 /opt/gitlab-runner-controller/config")
 	if err != nil {
 		return false, err
 	}
 	if code != 0 {
-		return false, errors.New("could not create private runner configuration directory")
+		return false, toolExitError("run_shell_command", "ConfigurationDirectory", code, "could not create private runner configuration directory")
 	}
 	if err := p.write(ctx, id, options.Machine, "/opt/gitlab-runner-controller/config/config.toml", string(data), "0600"); err != nil {
 		return false, err
@@ -215,7 +215,7 @@ exit 0`))
 		return false, err
 	}
 	if code != 0 {
-		return false, fmt.Errorf("runner startup exited with code %d; inspect the provider resource", code)
+		return false, toolExitError("run_shell_command", "RunnerStartup", code, "runner startup failed; inspect the provider resource")
 	}
 	return true, nil
 }
@@ -285,19 +285,17 @@ fi
 }
 
 const shellHomeAccountScript = `set -eu
-FOUND=0
-while IFS=: read -r ACCOUNT_NAME ACCOUNT_PASSWORD ACCOUNT_UID ACCOUNT_GID ACCOUNT_GECOS ACCOUNT_HOME ACCOUNT_SHELL || [ -n "$ACCOUNT_NAME" ]; do
-  if [ "$ACCOUNT_NAME" != "$1" ]; then continue; fi
-  test "$FOUND" = 0
-  FOUND=1
-  test -d "$ACCOUNT_HOME"
-  cd "$ACCOUNT_HOME"
-  test "$(pwd -P)" = "$ACCOUNT_HOME"
-  printf "%s:%s:%s\n" "$ACCOUNT_UID" "$ACCOUNT_GID" "$ACCOUNT_HOME"
-done </etc/passwd
-test "$FOUND" = 1`
+ACCOUNT_UID=$(id -u)
+ACCOUNT_GID=$(id -g)
+test -d "$HOME"
+cd "$HOME"
+test "$(pwd -P)" = "$HOME"
+printf "%s:%s:%s\n" "$ACCOUNT_UID" "$ACCOUNT_GID" "$HOME"`
 
-const shellHomeScript = `SHELL_ACCOUNT=$(docker run --rm --network none --read-only --user 0:0 --entrypoint sh "$IMAGE" -c '` + shellHomeAccountScript + `' home "$SHELL_USER")
+const shellHomeScript = `SHELL_ACCOUNT=$(
+  unset HOME
+  docker run --rm --network none --read-only --env HOME --user "$SHELL_USER" --entrypoint sh "$IMAGE" -c '` + shellHomeAccountScript + `'
+)
 CARRIAGE_RETURN=$(printf '\r')
 case "$SHELL_ACCOUNT" in *'
 '*|*"$CARRIAGE_RETURN"*) exit 20 ;; esac

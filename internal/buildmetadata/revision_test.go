@@ -13,7 +13,7 @@ func TestRevisionHashesOnlyAllowlistedBuildInputs(t *testing.T) {
 	current := func() string {
 		t.Helper()
 		value, err := Revision(root)
-		if err != nil || !strings.HasPrefix(value, "sha256.") || !strings.HasSuffix(value, ".sdk.v0.1.0") || len(value) != 82 {
+		if err != nil || !strings.HasPrefix(value, "sha256.") || !strings.HasSuffix(value, ".sdk.v0.1.1") || len(value) != 82 {
 			t.Fatalf("revision=%q err=%v", value, err)
 		}
 		return value
@@ -52,7 +52,7 @@ func TestRevisionRequiresVersionedSDKAndRegularInputs(t *testing.T) {
 	for name, data := range map[string]string{
 		"invalid module": "not a go.mod file\n",
 		"missing SDK":    "module fixture\n",
-		"replacement":    "module fixture\nrequire " + SDKModulePath + " v0.1.0\nreplace " + SDKModulePath + " => ../controller\n",
+		"replacement":    "module fixture\nrequire " + SDKModulePath + " v0.1.1\nreplace " + SDKModulePath + " => ../controller\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			root, write := revisionFixture(t)
@@ -74,12 +74,12 @@ func TestRevisionRequiresVersionedSDKAndRegularInputs(t *testing.T) {
 }
 
 func TestFormatRevisionValidatesBoundedSourceAndSDK(t *testing.T) {
-	value, err := FormatRevision("source-1", "v0.1.0")
-	if err != nil || value != "source-1.sdk.v0.1.0" {
+	value, err := FormatRevision("source-1", "v0.1.1")
+	if err != nil || value != "source-1.sdk.v0.1.1" {
 		t.Fatalf("revision=%q err=%v", value, err)
 	}
 	for _, source := range []string{"", "unsafe\nvalue", "unsafe value", strings.Repeat("x", 129), strings.Repeat("x", 120)} {
-		if _, err := FormatRevision(source, "v0.1.0"); err == nil {
+		if _, err := FormatRevision(source, "v0.1.1"); err == nil {
 			t.Fatal("invalid or excessive source identity was accepted")
 		}
 	}
@@ -101,9 +101,9 @@ func TestSDKVersionRequiresUnreplacedModuleBuildInfo(t *testing.T) {
 	}{
 		{"missing build info", nil, ""},
 		{"missing SDK", &debug.BuildInfo{}, ""},
-		{"published SDK", info("v0.1.0", nil), "v0.1.0"},
+		{"published SDK", info("v0.1.1", nil), "v0.1.1"},
 		{"unversioned SDK", info("(devel)", nil), ""},
-		{"replaced SDK", info("v0.1.0", &debug.Module{Path: "../controller"}), ""},
+		{"replaced SDK", info("v0.1.1", &debug.Module{Path: "../controller"}), ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := SDKVersion(test.info)
@@ -127,7 +127,7 @@ func revisionFixture(t *testing.T) (string, func(string, string)) {
 			t.Fatal(err)
 		}
 	}
-	write("go.mod", "module fixture\nrequire "+SDKModulePath+" v0.1.0\n")
+	write("go.mod", "module fixture\nrequire "+SDKModulePath+" v0.1.1\n")
 	write("go.sum", "")
 	write("cmd/main.go", "package main\n")
 	write("internal/runtime.go", "package runtime\n")

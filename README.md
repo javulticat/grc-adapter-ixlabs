@@ -137,6 +137,8 @@ the specified user, home directory, shell, and required build tools. Shell jobs
 share that manager's filesystem and user.
 
 Retained shell managers mount an owned named Docker volume at that user's home.
+Docker resolves the user's numeric UID, GID, and canonical home in the selected
+image; inherited `HOME` overrides are removed during the account probe.
 The volume survives manager container recreation and playground stop/resume.
 It stays on the playground's Docker host; destroying or losing that host also
 loses the volume. Disposable managers do not keep a reusable home volume.
@@ -158,7 +160,11 @@ make smoke
 
 Checks use local HTTP/TLS fixtures and fakes only. They cover account mismatches,
 rate limits, bounded/redacted transport, SSE, lifecycle acknowledgments, init task
-waiting, shell failure handling, runtime TOML, and the actual adapter subprocess.
+waiting, shell failure handling, runtime TOML, safe outbound command/file payloads,
+and the actual adapter subprocess. Failures expose fixed operation and reason
+codes through the controller protocol, including MCP HTTP/JSON-RPC/Cloudflare
+diagnostics and runner command stages with numeric exit codes. Response bodies,
+command output, and secrets remain private.
 No authenticated live API calls or cloud mutations are part of the test suite.
 The current inventory and startup-file contracts were independently checked
 against public primary sources; see [API evidence](docs/runtime.md#api-evidence).

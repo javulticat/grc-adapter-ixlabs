@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -33,8 +34,23 @@ type Provider struct {
 	verified    bool
 }
 
-func invalid(operation, detail string) error {
-	return &provider.Error{Operation: operation, Kind: provider.Invalid, Detail: detail, NoSideEffect: true}
+func diagnosticError(kind provider.ErrorKind, detail string, diagnostic provider.Diagnostic) *provider.Error {
+	return &provider.Error{Operation: diagnostic.Operation, Kind: kind, Detail: detail, Diagnostic: &diagnostic}
+}
+
+func invalid(operation, code, detail string) *provider.Error {
+	err := diagnosticError(provider.Invalid, detail, provider.Diagnostic{Operation: operation, Code: code})
+	err.NoSideEffect = true
+	return err
+}
+
+// Result errors follow a successful MCP call, which requires HTTP 200.
+func toolResultError(tool, code, detail string) *provider.Error {
+	return diagnosticError(provider.Transient, detail, provider.Diagnostic{Operation: tool, HTTPStatus: http.StatusOK, Code: code})
+}
+
+func toolExitError(tool, stage string, exitCode int, detail string) *provider.Error {
+	return toolResultError(tool, stage+"_Exit"+strconv.Itoa(exitCode), detail)
 }
 
 // New reads only the adapter's allowlisted child environment.
@@ -45,7 +61,7 @@ func New(getenv func(string) string, timeout time.Duration) (*Provider, error) {
 	}
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(endpoint, "\r\n\x00") {
-		return nil, invalid("configuration", "endpoint must be an HTTPS URL without credentials, query, or fragment")
+		return nil, invalid("configuration", "InvalidEndpoint", "endpoint must be an HTTPS URL without credentials, query, or fragment")
 	}
 	u.Host = strings.ToLower(u.Host)
 	if u.Port() == "443" {
@@ -56,7 +72,7 @@ func New(getenv func(string) string, timeout time.Duration) (*Provider, error) {
 	}
 	if u.Port() != "" {
 		if port, err := strconv.Atoi(u.Port()); err != nil || port < 1 || port > 65535 {
-			return nil, invalid("configuration", "endpoint port is invalid")
+			return nil, invalid("configuration", "InvalidEndpointPort", "endpoint port is invalid")
 		}
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
@@ -66,27 +82,27 @@ func New(getenv func(string) string, timeout time.Duration) (*Provider, error) {
 	endpoint = u.String()
 	token := getenv("ADAPTER_TOKEN")
 	if !singleLine(token) {
-		return nil, invalid("configuration", "ADAPTER_TOKEN must contain a nonempty single-line secret")
+		return nil, invalid("configuration", "InvalidCredential", "ADAPTER_TOKEN must contain a nonempty single-line secret")
 	}
 	identity := getenv("ADAPTER_ACCOUNT_ID")
 	service, id, ok := strings.Cut(identity, ":")
 	if !ok || !singleLine(id) || len(identity) > 256 || strings.Contains(id, ":") || strings.TrimSpace(id) != id || (service != "github" && service != "gitlab" && service != "google") {
-		return nil, invalid("configuration", "ADAPTER_ACCOUNT_ID must select a linked profile ID")
+		return nil, invalid("configuration", "InvalidAccountIdentity", "ADAPTER_ACCOUNT_ID must select a linked profile ID")
 	}
 	lifecycle := provider.Lifecycle(getenv("ADAPTER_LIFECYCLE"))
 	if lifecycle != provider.Retained && lifecycle != provider.Disposable {
-		return nil, invalid("configuration", "ADAPTER_LIFECYCLE must be retained or disposable")
+		return nil, invalid("configuration", "InvalidLifecycle", "ADAPTER_LIFECYCLE must be retained or disposable")
 	}
 	protocol := getenv("ADAPTER_PROTOCOL_VERSION")
 	if protocol == "" {
 		protocol = "2025-11-25"
 	}
 	if !singleLine(protocol) {
-		return nil, invalid("configuration", "invalid MCP protocol version")
+		return nil, invalid("configuration", "InvalidProtocolVersion", "invalid MCP protocol version")
 	}
 	revision, err := adapterRevision()
 	if err != nil {
-		return nil, invalid("configuration", err.Error())
+		return nil, invalid("configuration", "InvalidBuildRevision", err.Error())
 	}
 	digest := sha256.Sum256([]byte(endpoint))
 	return &Provider{transport: &transport{endpoint: endpoint, token: token, protocol: protocol, http: newHTTPClient(timeout)}, description: provider.Description{
@@ -116,7 +132,9 @@ func (p *Provider) Describe(ctx context.Context) (provider.Description, error) {
 		}
 	}
 	if canonical == "" || canonical != p.description.Identity {
-		return provider.Description{}, invalid("get_my_profile", "canonical account identity is missing or differs from configuration")
+		err := invalid("get_my_profile", "AccountIdentityMismatch", "canonical account identity is missing or differs from configuration")
+		err.Diagnostic.HTTPStatus = http.StatusOK
+		return provider.Description{}, err
 	}
 	p.verified = true
 	return p.description, nil
@@ -124,10 +142,10 @@ func (p *Provider) Describe(ctx context.Context) (provider.Description, error) {
 
 func (p *Provider) mutation(operation string, lifecycle provider.Lifecycle) error {
 	if p.description.Lifecycle != lifecycle {
-		return invalid(operation, "operation is incompatible with the configured lifecycle")
+		return invalid(operation, "LifecycleMismatch", "operation is incompatible with the configured lifecycle")
 	}
 	if !p.verified {
-		return invalid(operation, "account identity has not been verified")
+		return invalid(operation, "AccountUnverified", "account identity has not been verified")
 	}
 	return nil
 }
@@ -136,17 +154,17 @@ func poolOptions(raw json.RawMessage) (PoolOptions, error) {
 	options := PoolOptions{Playground: "docker", Machine: "docker-01"}
 	if len(raw) > 0 {
 		if err := decodeStrict(raw, &options); err != nil {
-			return options, invalid("options", "invalid compute options")
+			return options, invalid("options", "InvalidComputeOptions", "invalid compute options")
 		}
 	}
 	if !singleLine(options.Playground) || !singleLine(options.Machine) {
-		return options, invalid("options", "playground and machine must be nonempty single-line values")
+		return options, invalid("options", "InvalidPlacement", "playground and machine must be nonempty single-line values")
 	}
 	if options.ImagePullTask == "" && !options.Prebuilt {
 		options.ImagePullTask = "init_pull_runner_image"
 	}
 	if options.ImagePullTask != "" && !singleLine(options.ImagePullTask) {
-		return options, invalid("options", "invalid image pull task name")
+		return options, invalid("options", "InvalidImagePullTask", "invalid image pull task name")
 	}
 	return options, nil
 }
@@ -179,21 +197,21 @@ func (p *Provider) List(ctx context.Context) ([]provider.Resource, error) {
 		Plays json.RawMessage `json:"plays"`
 	}
 	if err := decodeStrict(raw, &result); err != nil {
-		return nil, errors.New("resource inventory is missing or has unsupported completeness metadata")
+		return nil, toolResultError("list_plays", "InvalidInventory", "resource inventory is missing or has unsupported completeness metadata")
 	}
 	var plays []play
 	if err := json.Unmarshal(result.Plays, &plays); err != nil || plays == nil {
-		return nil, errors.New("resource inventory is missing or invalid")
+		return nil, toolResultError("list_plays", "InvalidInventory", "resource inventory is missing or invalid")
 	}
 	resources := make([]provider.Resource, 0, len(plays))
 	seen := map[string]bool{}
 	for _, item := range plays {
 		resource, err := item.resource()
 		if err != nil {
-			return nil, err
+			return nil, toolResultError("list_plays", "InvalidResource", err.Error())
 		}
 		if seen[resource.ID] {
-			return nil, errors.New("duplicate resource IDs in inventory")
+			return nil, toolResultError("list_plays", "DuplicateResourceID", "duplicate resource IDs in inventory")
 		}
 		seen[resource.ID] = true
 		resources = append(resources, resource)
@@ -206,7 +224,7 @@ func (p *Provider) Create(ctx context.Context, request provider.CreateRequest) (
 		return provider.Resource{}, err
 	}
 	if !singleLine(request.OperationID) || len(request.OperationID) > 256 || strings.TrimSpace(request.OperationID) != request.OperationID || strings.ContainsFunc(request.OperationID, unicode.IsControl) {
-		return provider.Resource{}, invalid("start_play", "creation operation ID must be a nonempty single-line identifier of at most 256 bytes")
+		return provider.Resource{}, invalid("start_play", "InvalidOperationID", "creation operation ID must be a nonempty single-line identifier of at most 256 bytes")
 	}
 	options, err := poolOptions(request.Options)
 	if err != nil {
@@ -228,7 +246,7 @@ func (p *Provider) Create(ctx context.Context, request provider.CreateRequest) (
 		AdapterRevision string `json:"adapter_revision"`
 	}{1, request.OperationID, request.Runner.Name, p.description.Identity, p.description.Scope, p.description.Revision})
 	if err != nil {
-		return provider.Resource{}, invalid("start_play", "could not encode creation ownership marker")
+		return provider.Resource{}, invalid("start_play", "OwnershipEncodingFailed", "could not encode creation ownership marker")
 	}
 	args := map[string]any{
 		"playground":   options.Playground,
@@ -243,7 +261,9 @@ func (p *Provider) Create(ctx context.Context, request provider.CreateRequest) (
 	}
 	resource, err := result.resource()
 	if err != nil {
-		return provider.Resource{}, &provider.Error{Operation: "start_play", Kind: provider.Uncertain, Detail: "creation response omitted identity or state"}
+		err := toolResultError("start_play", "InvalidResource", "creation response omitted identity or state")
+		err.Kind = provider.Uncertain
+		return provider.Resource{}, err
 	}
 	return resource, nil
 }
@@ -257,7 +277,7 @@ func (p *Provider) Resume(ctx context.Context, id string) error {
 		return err
 	}
 	if result.ID != id {
-		return errors.New("restart returned an unexpected resource ID")
+		return toolResultError("restart_play", "ResourceIDMismatch", "restart returned an unexpected resource ID")
 	}
 	return nil
 }
@@ -275,7 +295,7 @@ func (p *Provider) confirmed(ctx context.Context, tool, id string, confirm bool)
 		return err
 	}
 	if !result.OK || result.ID != id {
-		return errors.New("lifecycle operation did not confirm the requested resource")
+		return toolResultError(tool, "LifecycleUnconfirmed", "lifecycle operation did not confirm the requested resource")
 	}
 	return nil
 }
@@ -301,7 +321,7 @@ func (p *Provider) Destroy(ctx context.Context, id string) error {
 
 func (p *Provider) write(ctx context.Context, id, machine, path, content, mode string) error {
 	if len(content) > 46080 {
-		return invalid("write_file", "file content exceeds service limit")
+		return invalid("write_file", "FileTooLarge", "file content exceeds service limit")
 	}
 	var result struct {
 		OK bool `json:"ok"`
@@ -310,7 +330,7 @@ func (p *Provider) write(ctx context.Context, id, machine, path, content, mode s
 		return err
 	}
 	if !result.OK {
-		return errors.New("file write was not confirmed")
+		return toolResultError("write_file", "WriteUnconfirmed", "file write was not confirmed")
 	}
 	return nil
 }
@@ -323,8 +343,11 @@ func (p *Provider) command(ctx context.Context, id, machine, command string) (in
 	if err := p.transport.call(ctx, "run_shell_command", map[string]any{"playId": id, "machine": machine, "user": "root", "cmd": command, "timeoutSeconds": 45}, &result); err != nil {
 		return -1, err
 	}
-	if result.TimedOut || result.ExitCode == nil {
-		return -1, errors.New("runner command timed out or omitted exit status")
+	if result.TimedOut {
+		return -1, toolResultError("run_shell_command", "CommandTimedOut", "runner command timed out")
+	}
+	if result.ExitCode == nil {
+		return -1, toolResultError("run_shell_command", "ExitStatusMissing", "runner command omitted exit status")
 	}
 	return *result.ExitCode, nil
 }

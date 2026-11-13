@@ -10,12 +10,12 @@ ARG TARGETARCH
 RUN revision="$(go run ./cmd/buildrevision)" && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X github.com/javulticat/grc-adapter-ixlabs/internal/ixlabs.buildRevision=${revision}" -o /out/grc-adapter-ixlabs ./cmd/grc-adapter-ixlabs
 
-FROM ghcr.io/javulticat/gitlab-runner-controller:v0.1.0@sha256:c507f1a2b29a90c4927ae310489906c92a9fa749fc362169cce8d4f7d8438f29
+FROM ghcr.io/javulticat/gitlab-runner-controller:v0.1.1@sha256:2ef69c0011444b753f7e73b532d9614a5b2b151e6c5424b15d33560ae9b9db1a
 LABEL org.opencontainers.image.title="GitLab Runner Controller with iximiuz Labs adapter" \
       org.opencontainers.image.source="https://github.com/javulticat/grc-adapter-ixlabs" \
       org.opencontainers.image.url="https://github.com/javulticat/grc-adapter-ixlabs" \
       org.opencontainers.image.description="GitLab Runner Controller bundled with the iximiuz Labs hosting adapter" \
-      org.opencontainers.image.version="v0.1.0" \
+      org.opencontainers.image.version="v0.1.1" \
       org.opencontainers.image.revision="" \
       org.opencontainers.image.created="" \
       org.opencontainers.image.licenses="AGPL-3.0-only"

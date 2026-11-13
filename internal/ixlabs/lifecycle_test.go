@@ -288,12 +288,14 @@ func TestMissingBootstrapTaskFailsAndPrebuiltCanSkipIt(t *testing.T) {
 }
 
 func TestBootstrapWaitsForInitTaskAndChecksStartup(t *testing.T) {
+	failedExit := 20
 	for _, test := range []struct {
 		status     string
 		exit       *int
 		wantLaunch bool
 		wantError  bool
-	}{{"running", nil, false, false}, {"unknown", nil, false, false}, {"", nil, false, false}, {"completed", nil, true, false}, {"failed", nil, false, true}} {
+		code       string
+	}{{"running", nil, false, false, ""}, {"unknown", nil, false, false, ""}, {"", nil, false, false, ""}, {"completed", nil, true, false, ""}, {"failed", nil, false, true, "ImagePullFailed"}, {"failed", &failedExit, false, true, "ImagePull_Exit20"}, {"completed", &failedExit, false, true, "ImagePull_Exit20"}} {
 		t.Run(test.status, func(t *testing.T) {
 			calls := 0
 			p := rpcServer(t, func(w http.ResponseWriter, request rpcRequest) {
@@ -316,6 +318,9 @@ func TestBootstrapWaitsForInitTaskAndChecksStartup(t *testing.T) {
 			ready, err := p.Configure(context.Background(), "a", nil, runtimeSpec())
 			if ready != test.wantLaunch || (err != nil) != test.wantError || (calls > 2) != test.wantLaunch {
 				t.Fatalf("ready=%v err=%v commands=%d", ready, err, calls)
+			}
+			if test.wantError {
+				requireResultDiagnostic(t, err, provider.Transient, "get_play_tasks", test.code)
 			}
 		})
 	}

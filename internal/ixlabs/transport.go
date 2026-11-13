@@ -38,14 +38,18 @@ type envelope struct {
 }
 
 func (t *transport) call(ctx context.Context, tool string, arguments any, result any) error {
+	diagnostic := provider.Diagnostic{Operation: tool}
+	failure := func(kind provider.ErrorKind, detail string) *provider.Error {
+		return diagnosticError(kind, detail, diagnostic)
+	}
 	id := t.sequence.Add(1)
 	data, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": arguments}})
 	if err != nil {
-		return &provider.Error{Operation: tool, Kind: provider.Invalid, Detail: "invalid arguments"}
+		return failure(provider.Invalid, "invalid arguments")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.endpoint, bytes.NewReader(data))
 	if err != nil {
-		return &provider.Error{Operation: tool, Kind: provider.Invalid, Detail: "invalid endpoint"}
+		return failure(provider.Invalid, "invalid endpoint")
 	}
 	req.Header.Set("Authorization", "Bearer "+t.token)
 	req.Header.Set("Content-Type", "application/json")
@@ -57,13 +61,14 @@ func (t *transport) call(ctx context.Context, tool string, arguments any, result
 	if tool == "start_play" || tool == "destroy_play" {
 		kind = provider.Uncertain
 	}
-	failure := func(detail string) error { return &provider.Error{Operation: tool, Kind: kind, Detail: detail} }
 	response, err := t.http.Do(req)
 	if err != nil {
-		return failure("request failed or timed out")
+		return failure(kind, "request failed or timed out")
 	}
 	defer response.Body.Close()
+	diagnostic.HTTPStatus = response.StatusCode
 	if response.StatusCode != http.StatusOK {
+		diagnostic.Code = cloudflareCode(response)
 		if response.StatusCode >= 400 && response.StatusCode < 500 {
 			kind = provider.Invalid
 		}
@@ -72,49 +77,56 @@ func (t *transport) call(ctx context.Context, tool string, arguments any, result
 			if delay == 0 {
 				delay = 30 * time.Second
 			}
-			return &provider.Error{Operation: tool, Kind: provider.Transient, Detail: "rate limit reached", RetryAfter: delay, NoSideEffect: true}
+			err := failure(provider.Transient, "rate limit reached")
+			err.RetryAfter, err.NoSideEffect = delay, true
+			return err
 		}
 		switch response.StatusCode {
 		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
-			return &provider.Error{Operation: tool, Kind: kind, Detail: fmt.Sprintf("HTTP %d", response.StatusCode), NoSideEffect: true}
+			err := failure(kind, fmt.Sprintf("HTTP %d", response.StatusCode))
+			err.NoSideEffect = true
+			return err
 		}
-		return failure(fmt.Sprintf("HTTP %d", response.StatusCode))
+		return failure(kind, fmt.Sprintf("HTTP %d", response.StatusCode))
 	}
 	body, err := readBody(response, 4<<20)
 	if err != nil {
-		return failure(err.Error())
+		return failure(kind, err.Error())
 	}
 	if strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
 		body, err = sseResponse(body, id)
 		if err != nil {
-			return failure(err.Error())
+			return failure(kind, err.Error())
 		}
 	}
 	var message envelope
 	if err := json.Unmarshal(body, &message); err != nil || message.JSONRPC != "2.0" || message.ID != id {
-		return failure("invalid JSON-RPC response or request ID")
+		return failure(kind, "invalid JSON-RPC response or request ID")
 	}
 	if len(message.Error) > 0 && string(message.Error) != "null" {
 		var rpcError struct {
-			Code int `json:"code"`
+			Code *int64 `json:"code"`
 		}
-		if json.Unmarshal(message.Error, &rpcError) == nil && message.Result == nil {
-			switch rpcError.Code {
+		if json.Unmarshal(message.Error, &rpcError) == nil && rpcError.Code != nil && message.Result == nil {
+			diagnostic.Code = fmt.Sprintf("JSONRPC_%d", *rpcError.Code)
+			switch *rpcError.Code {
 			case -32600, -32601, -32602:
-				return &provider.Error{Operation: tool, Kind: provider.Invalid, Detail: "JSON-RPC request rejected before dispatch", NoSideEffect: true}
+				err := failure(provider.Invalid, "JSON-RPC request rejected before dispatch")
+				err.NoSideEffect = true
+				return err
 			}
 		}
-		return failure("JSON-RPC error (response detail suppressed)")
+		return failure(kind, "JSON-RPC error (response detail suppressed)")
 	}
 	if message.Result == nil {
-		return failure("missing tool result")
+		return failure(kind, "missing tool result")
 	}
 	if message.Result.IsError {
-		return failure("tool failed (response detail suppressed)")
+		return failure(kind, "tool failed (response detail suppressed)")
 	}
 	if raw := message.Result.Structured; len(raw) > 0 && string(raw) != "null" {
 		if json.Unmarshal(raw, result) != nil {
-			return failure("invalid structured tool result")
+			return failure(kind, "invalid structured tool result")
 		}
 		return nil
 	}
@@ -123,7 +135,32 @@ func (t *transport) call(ctx context.Context, tool string, arguments any, result
 			return nil
 		}
 	}
-	return failure("missing JSON tool content")
+	return failure(kind, "missing JSON tool content")
+}
+
+func cloudflareCode(response *http.Response) string {
+	if response.StatusCode != http.StatusForbidden {
+		return ""
+	}
+	if response.Header.Get("Cf-Mitigated") == "challenge" {
+		return "CloudflareChallenge"
+	}
+	if !strings.EqualFold(strings.TrimSpace(response.Header.Get("Server")), "cloudflare") && response.Header.Get("Cf-Ray") == "" {
+		return ""
+	}
+	body, err := readBody(response, 32<<10)
+	if err != nil {
+		// Optional page detection must not change the HTTP failure classification.
+		return ""
+	}
+	page := string(body)
+	if strings.Contains(page, "Sorry, you have been blocked") && strings.Contains(page, "Cloudflare Ray ID") {
+		return "CloudflareFirewallBlock"
+	}
+	if strings.Contains(page, `cf-error-code">1020<`) && strings.Contains(page, "Access denied") && strings.Contains(page, "Cloudflare") {
+		return "Cloudflare1020"
+	}
+	return ""
 }
 
 func sseResponse(body []byte, id uint64) ([]byte, error) {

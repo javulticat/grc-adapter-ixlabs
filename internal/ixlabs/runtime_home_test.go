@@ -85,7 +85,18 @@ case "$COMMAND" in
       printf 'launched\n' >> "$FIXTURE/launched"
     else
       case "$*" in
-        *FOUND=0*) test ! -f "$FIXTURE/account-failed"; cat "$FIXTURE/account" ;;
+        *'ACCOUNT_UID=$(id -u)'*)
+          test -z "${HOME+x}"
+          test "$#" = 13
+          test "$1" = --rm
+          test "$2" = --network && test "$3" = none
+          test "$4" = --read-only
+          test "$5" = --env && test "$6" = HOME
+          test "$7" = --user && test "$8" = "$EXPECTED_SHELL_USER"
+          test "$9" = --entrypoint && test "${10}" = sh
+          test "${11}" = "$EXPECTED_IMAGE" && test "${12}" = -c
+          test ! -f "$FIXTURE/account-failed"
+          cat "$FIXTURE/account" ;;
         *'test -d "$1" && test -w "$1"'*)
           case "$*" in *volume-nocopy*) exit 99 ;; esac
           if [ ! -s "$FIXTURE/data" ]; then
@@ -160,7 +171,7 @@ func (f *shellHomeFixture) run(t *testing.T, lifecycle provider.Lifecycle) error
 	t.Helper()
 	script := strings.ReplaceAll(launcher(f.spec, f.options, lifecycle), "/opt/gitlab-runner-controller/config", filepath.Join(f.directory, "config"))
 	command := exec.Command("sh", "-c", script)
-	command.Env = append(os.Environ(), "PATH="+f.directory+":/usr/bin:/bin", "FIXTURE="+f.directory, "HOME_VOLUME="+shellHomeVolume(f.spec.Name, f.options.ShellUser), "SHELL_HOME="+f.home)
+	command.Env = append(os.Environ(), "PATH="+f.directory+":/usr/bin:/bin", "FIXTURE="+f.directory, "HOME_VOLUME="+shellHomeVolume(f.spec.Name, f.options.ShellUser), "SHELL_HOME="+f.home, "EXPECTED_SHELL_USER="+f.options.ShellUser, "EXPECTED_IMAGE="+f.options.Image)
 	output, err := command.CombinedOutput()
 	if len(output) != 0 {
 		t.Logf("launcher output: %s", output)
@@ -208,37 +219,66 @@ func TestRetainedShellHomeSurvivesManagerRecreationAndResume(t *testing.T) {
 	}
 }
 
-func TestShellHomeAccountUsesCanonicalImagePasswdHome(t *testing.T) {
+func TestShellHomeAccountUsesDockerResolvedIdentity(t *testing.T) {
 	for _, shell := range []string{"sh", "bash"} {
 		for _, test := range []struct {
-			name, account, home string
-			wantError           bool
+			name, home, idFailure string
+			wantError             bool
 		}{
-			{"configured user", "runner:x:1001:1002::@HOME@:/bin/sh\n", "home with spaces", false},
-			{"missing final newline", "runner:x:1001:1002::@HOME@:/bin/sh", "home", false},
-			{"missing user", "another:x:1001:1002::@HOME@:/bin/sh\n", "home", true},
-			{"duplicate user", "runner:x:1001:1002::@HOME@:/bin/sh\nrunner:x:1001:1002::@HOME@:/bin/sh\n", "home", true},
-			{"symlink home", "runner:x:1001:1002::@HOME@:/bin/sh\n", "linked", true},
+			{"canonical home", "home", "", false},
+			{"spaces in home", "home with spaces", "", false},
+			{"unset home", "unset", "", true},
+			{"empty home", "", "", true},
+			{"missing directory", "missing", "", true},
+			{"symlink home", "linked", "", true},
+			{"relative home", "relative", "", true},
+			{"noncanonical home", "home/.", "", true},
+			{"UID failure", "home", "uid", true},
+			{"GID failure", "home", "gid", true},
 		} {
 			t.Run(shell+"/"+test.name, func(t *testing.T) {
 				directory, err := filepath.EvalSymlinks(t.TempDir())
 				if err != nil {
 					t.Fatal(err)
 				}
-				home := filepath.Join(directory, test.home)
+				home := filepath.Join(directory, "home")
+				if err := os.Mkdir(home, 0700); err != nil {
+					t.Fatal(err)
+				}
+				switch test.home {
+				case "", "relative":
+					home = test.home
+				case "home/.":
+					home += "/."
+				default:
+					home = filepath.Join(directory, test.home)
+				}
 				if test.home == "linked" {
 					if err := os.Symlink(directory, home); err != nil {
 						t.Fatal(err)
 					}
-				} else if err := os.Mkdir(home, 0700); err != nil {
+				} else if test.home == "home with spaces" || test.home == "relative" {
+					if err := os.Mkdir(filepath.Join(directory, test.home), 0700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				id := `#!/bin/sh
+set -eu
+case "$1" in
+  -u) test "$ID_FAILURE" != uid; printf '1001\n' ;;
+  -g) test "$ID_FAILURE" != gid; printf '1002\n' ;;
+  *) exit 99 ;;
+esac
+`
+				if err := os.WriteFile(filepath.Join(directory, "id"), []byte(id), 0700); err != nil {
 					t.Fatal(err)
 				}
-				passwd := filepath.Join(directory, "passwd")
-				if err := os.WriteFile(passwd, []byte(strings.ReplaceAll(test.account, "@HOME@", home)), 0600); err != nil {
-					t.Fatal(err)
+				command := exec.Command(shell, "-c", shellHomeAccountScript)
+				command.Dir = directory
+				command.Env = []string{"PATH=" + directory + ":/usr/bin:/bin", "ID_FAILURE=" + test.idFailure}
+				if test.home != "unset" {
+					command.Env = append(command.Env, "HOME="+home)
 				}
-				script := strings.ReplaceAll(shellHomeAccountScript, "/etc/passwd", quote(passwd))
-				command := exec.Command(shell, "-c", script, "home", "runner")
 				output, err := command.CombinedOutput()
 				if (err != nil) != test.wantError || (!test.wantError && string(output) != "1001:1002:"+home+"\n") {
 					t.Fatalf("account lookup: output=%q error=%v", output, err)

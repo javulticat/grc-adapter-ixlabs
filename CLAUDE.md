@@ -9,6 +9,7 @@ Read before changes:
 - `README.md`: setup, explicit lifecycles, account binding, compute/runtime options.
 - `docs/runtime.md`: MCP invariants, private bootstrap, readiness, drain, recovery.
 - `docs/deployment.md`: static binary, image, Compose, and hosting recipes.
+- `CHANGELOG.md`: release history and behavior changes.
 - `controller.example.json`, `.env.example`: private controller binding example.
 
 Canonical modules are `github.com/javulticat/grc-adapter-ixlabs` and

@@ -1,12 +1,16 @@
 package ixlabs
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/javulticat/gitlab-runner-controller/pkg/provider"
 )
 
 func TestRetryDelay(t *testing.T) {
@@ -18,6 +22,69 @@ func TestRetryDelay(t *testing.T) {
 		if got := retryDelay(http.Header{"Retry-After": {test.value}, "Ratelimit-Reset": {test.reset}}, now); got != test.want {
 			t.Fatalf("%q got %v want %v", test.value, got, test.want)
 		}
+	}
+}
+
+func TestCloudflareDiagnosticsExcludeBodiesAndProxyMetadata(t *testing.T) {
+	for _, test := range []struct {
+		name, server, ray, mitigated, body, code string
+		status                                   int
+	}{
+		{name: "firewall", status: 403, server: "cloudflare", ray: "private-ray", body: "Sorry, you have been blocked. Cloudflare Ray ID: private-ray private-body", code: "CloudflareFirewallBlock"},
+		{name: "access rule", status: 403, server: "cloudflare", body: `<span class="cf-error-code">1020</span> Access denied. Cloudflare private-body`, code: "Cloudflare1020"},
+		{name: "challenge", status: 403, mitigated: "challenge", body: "private-body", code: "CloudflareChallenge"},
+		{name: "origin denial behind proxy", status: 403, server: "cloudflare", ray: "private-ray", body: "Access denied private-body"},
+		{name: "unverified page", status: 403, body: "Sorry, you have been blocked. Cloudflare Ray ID: private-ray"},
+		{name: "wrong status", status: 500, server: "cloudflare", mitigated: "challenge", body: "Sorry, you have been blocked. Cloudflare Ray ID: private-ray"},
+		{name: "oversized page", status: 403, server: "cloudflare", body: "Sorry, you have been blocked. Cloudflare Ray ID: private-ray" + strings.Repeat("x", 32<<10)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := rpcServer(t, func(w http.ResponseWriter, _ rpcRequest) {
+				w.Header().Set("Server", test.server)
+				w.Header().Set("Cf-Ray", test.ray)
+				w.Header().Set("Cf-Mitigated", test.mitigated)
+				w.WriteHeader(test.status)
+				if _, err := fmt.Fprint(w, test.body); err != nil {
+					t.Error("write fixture response")
+				}
+			})
+			_, err := p.Create(t.Context(), provider.CreateRequest{OperationID: "intent-1", Runner: runtimeSpec()})
+			var failure *provider.Error
+			if !errors.As(err, &failure) || failure.Diagnostic == nil || failure.Diagnostic.Code != test.code || failure.Diagnostic.Operation != "start_play" || failure.Diagnostic.HTTPStatus != test.status {
+				t.Fatalf("unexpected firewall diagnostic: %v", err)
+			}
+			if failure.NoSideEffect != (test.status == 403) || (test.status == 403 && failure.Kind != provider.Invalid) || (test.status == 500 && failure.Kind != provider.Uncertain) {
+				t.Fatal("firewall detection changed mutation uncertainty")
+			}
+			if strings.Contains(err.Error(), "private-") {
+				t.Fatal("diagnostic exposed a body or proxy identifier")
+			}
+		})
+	}
+}
+
+type failingTransport struct{}
+
+func (failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("private-network-error")
+}
+
+type failingResponseBody struct{}
+
+func (failingResponseBody) Read([]byte) (int, error) { return 0, errors.New("private-body-error") }
+func (failingResponseBody) Close() error             { return nil }
+
+func TestDiagnosticReadAndNetworkFailuresPreserveClassification(t *testing.T) {
+	response := &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Server": {"cloudflare"}}, Body: failingResponseBody{}}
+	if code := cloudflareCode(response); code != "" {
+		t.Fatalf("unreadable optional page produced code %q", code)
+	}
+	transport := &transport{endpoint: "https://example.test/mcp", http: &http.Client{Transport: failingTransport{}}}
+	var result any
+	err := transport.call(t.Context(), "start_play", map[string]any{}, &result)
+	var failure *provider.Error
+	if !errors.As(err, &failure) || failure.Kind != provider.Uncertain || failure.NoSideEffect || failure.Diagnostic == nil || failure.Diagnostic.Operation != "start_play" || failure.Diagnostic.HTTPStatus != 0 || failure.Diagnostic.Code != "" || strings.Contains(err.Error(), "private-") {
+		t.Fatalf("network error lost uncertainty or exposed private text: %v", err)
 	}
 }
 

@@ -41,10 +41,39 @@ func rpcServer(t *testing.T, respond func(http.ResponseWriter, rpcRequest)) *Pro
 		if r.Header.Get("Mcp-Name") != request.Params.Name {
 			t.Error("tool routing header differs from body")
 		}
+		for _, raw := range request.Params.Arguments {
+			var argument any
+			if err := json.Unmarshal(raw, &argument); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if hasBlockedAccountPath(argument) {
+				t.Error("outbound MCP command or file contains a firewall-blocked account path")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
 		respond(w, request)
 	}))
 	t.Cleanup(server.Close)
 	return &Provider{transport: &transport{endpoint: server.URL, token: "test-secret", protocol: "2025-11-25", http: newHTTPClient(time.Second)}, description: provider.Description{Identity: "github:123", Scope: "ixlabs:test", Lifecycle: provider.Retained, Revision: "1"}, verified: true}
+}
+
+func hasBlockedAccountPath(value any) bool {
+	switch value := value.(type) {
+	case string:
+		return strings.Contains(value, "/etc/passwd")
+	case []any:
+		return slices.ContainsFunc(value, hasBlockedAccountPath)
+	case map[string]any:
+		for key, item := range value {
+			if hasBlockedAccountPath(key) || hasBlockedAccountPath(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func reply(t *testing.T, w http.ResponseWriter, request rpcRequest, value any) {
@@ -89,19 +118,28 @@ func TestTransportFailuresAreClassifiedAndRedacted(t *testing.T) {
 		body         string
 		kind         provider.ErrorKind
 		noSideEffect bool
+		code         string
 	}{
-		{"server", 500, "test-secret", provider.Uncertain, false},
-		{"bad request", 400, "test-secret", provider.Invalid, true},
-		{"wrong ID", 200, `{"jsonrpc":"2.0","id":999,"result":{"structuredContent":{"ok":true}}}`, provider.Uncertain, false},
-		{"rpc error", 200, `{"jsonrpc":"2.0","id":1,"error":{"message":"test-secret"}}`, provider.Uncertain, false},
-		{"invalid rpc request", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"test-secret"}}`, provider.Invalid, true},
-		{"missing rpc method", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"test-secret"}}`, provider.Invalid, true},
-		{"invalid rpc params", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"test-secret"}}`, provider.Invalid, true},
-		{"rpc internal error", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"test-secret"}}`, provider.Uncertain, false},
-		{"tool error", 200, `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"test-secret"}]}}`, provider.Uncertain, false},
-		{"tool quota text", 200, `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"quota limit reached test-secret"}]}}`, provider.Uncertain, false},
-		{"malformed", 200, "test-secret", provider.Uncertain, false},
-		{"limited", 429, "test-secret", provider.Transient, true},
+		{"server", 500, "test-secret", provider.Uncertain, false, ""},
+		{"bad request", 400, "test-secret", provider.Invalid, true, ""},
+		{"forbidden", 403, "test-secret", provider.Invalid, true, ""},
+		{"wrong ID", 200, `{"jsonrpc":"2.0","id":999,"result":{"structuredContent":{"ok":true}}}`, provider.Uncertain, false, ""},
+		{"rpc error", 200, `{"jsonrpc":"2.0","id":1,"error":{"message":"test-secret"}}`, provider.Uncertain, false, ""},
+		{"invalid rpc request", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"test-secret"}}`, provider.Invalid, true, "JSONRPC_-32600"},
+		{"missing rpc method", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"test-secret"}}`, provider.Invalid, true, "JSONRPC_-32601"},
+		{"invalid rpc params", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"test-secret"}}`, provider.Invalid, true, "JSONRPC_-32602"},
+		{"rpc internal error", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"test-secret"}}`, provider.Uncertain, false, "JSONRPC_-32603"},
+		{"rpc null code", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":null,"message":"test-secret"}}`, provider.Uncertain, false, ""},
+		{"rpc string code", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":"test-secret"}}`, provider.Uncertain, false, ""},
+		{"rpc zero code", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":0,"message":"test-secret"}}`, provider.Uncertain, false, "JSONRPC_0"},
+		{"rpc positive code", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":42,"message":"test-secret"}}`, provider.Uncertain, false, "JSONRPC_42"},
+		{"rpc and result", 200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"test-secret"},"result":{}}`, provider.Uncertain, false, ""},
+		{"malformed rpc error", 200, `{"jsonrpc":"2.0","id":1,"error":"test-secret"}`, provider.Uncertain, false, ""},
+		{"unmatched rpc error", 200, `{"jsonrpc":"2.0","id":999,"error":{"code":-32602,"message":"test-secret"}}`, provider.Uncertain, false, ""},
+		{"tool error", 200, `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"test-secret"}]}}`, provider.Uncertain, false, ""},
+		{"tool quota text", 200, `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"quota limit reached test-secret"}]}}`, provider.Uncertain, false, ""},
+		{"malformed", 200, "test-secret", provider.Uncertain, false, ""},
+		{"limited", 429, "test-secret", provider.Transient, true, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := rpcServer(t, func(w http.ResponseWriter, _ rpcRequest) {
@@ -114,6 +152,12 @@ func TestTransportFailuresAreClassifiedAndRedacted(t *testing.T) {
 			if !errors.As(err, &failure) || failure.Kind != test.kind || failure.NoSideEffect != test.noSideEffect || strings.Contains(err.Error(), "test-secret") {
 				t.Fatalf("classification or redaction: %v", err)
 			}
+			if failure.Diagnostic == nil || failure.Diagnostic.Operation != "start_play" || failure.Diagnostic.HTTPStatus != test.status || failure.Diagnostic.Code != test.code || !failure.Diagnostic.Valid() {
+				t.Fatalf("missing or unsafe transport diagnostic: %+v", failure.Diagnostic)
+			}
+			if test.status == http.StatusTooManyRequests && failure.RetryAfter != time.Minute {
+				t.Fatal("diagnostic changed rate-limit backoff")
+			}
 		})
 	}
 }
@@ -121,8 +165,10 @@ func TestTransportFailuresAreClassifiedAndRedacted(t *testing.T) {
 func TestInvalidInventoryAndAcknowledgmentsFailClosed(t *testing.T) {
 	for _, value := range []any{map[string]any{}, map[string]any{"plays": []any{map[string]any{"id": "a"}}}, map[string]any{"plays": []any{map[string]any{"id": "a", "running": false}, map[string]any{"id": "a", "running": true}}}, map[string]any{"plays": []any{}, "nextCursor": "more"}, map[string]any{"plays": []any{}, "complete": false}, map[string]any{"plays": []any{}, "hasMore": true}} {
 		p := rpcServer(t, func(w http.ResponseWriter, request rpcRequest) { reply(t, w, request, value) })
-		if _, err := p.List(context.Background()); err == nil {
-			t.Fatal("invalid inventory was accepted")
+		_, err := p.List(context.Background())
+		var failure *provider.Error
+		if !errors.As(err, &failure) || failure.Diagnostic == nil || failure.Diagnostic.Operation != "list_plays" || failure.Diagnostic.HTTPStatus != http.StatusOK || failure.Diagnostic.Code == "" || failure.Kind != provider.Transient || failure.NoSideEffect {
+			t.Fatalf("invalid inventory lacks a safe diagnostic: %v", err)
 		}
 	}
 	p := rpcServer(t, func(w http.ResponseWriter, request rpcRequest) { reply(t, w, request, map[string]any{"ok": false}) })
@@ -196,6 +242,79 @@ func TestRunnerConfigurationAndStartupKeepTokenOutOfCommands(t *testing.T) {
 	}
 	if parsed.Concurrent != 3 || len(parsed.Runners) != 1 || parsed.Runners[0].URL != spec.GitLabURL || parsed.Runners[0].Token != spec.Token || parsed.Runners[0].Limit != 3 {
 		t.Fatal("runner configuration lost URL, token, or concurrency")
+	}
+}
+
+func TestMCPCommandsAndFilesAvoidBlockedAccountPath(t *testing.T) {
+	for _, lifecycle := range []provider.Lifecycle{provider.Retained, provider.Disposable} {
+		for _, executor := range []string{"shell", "docker"} {
+			t.Run(string(lifecycle)+"/"+executor, func(t *testing.T) {
+				commands, files, startup := 0, 0, 0
+				p := rpcServer(t, func(w http.ResponseWriter, request rpcRequest) {
+					switch request.Params.Name {
+					case "start_play":
+						if request.Params.Arguments["startupFiles"] == nil || request.Params.Arguments["initTasks"] == nil {
+							t.Error("creation did not exercise startup files and init commands")
+						}
+						startup++
+						reply(t, w, request, map[string]any{"id": "a", "running": true})
+					case "run_shell_command":
+						commands++
+						var command string
+						if err := json.Unmarshal(request.Params.Arguments["cmd"], &command); err != nil {
+							t.Error(err)
+						}
+						code := 0
+						if strings.HasPrefix(command, "set -eu\nCONTAINER=") && strings.Contains(command, "org.gitlab-runner-controller.revision") {
+							code = 10
+						}
+						if strings.Contains(command, "image_available()") && !strings.Contains(command, "nohup") {
+							code = 10
+						}
+						reply(t, w, request, map[string]any{"exitCode": code})
+					case "get_play_tasks":
+						reply(t, w, request, map[string]any{"tasks": []any{map[string]any{"name": "init_pull_runner_image", "status": "success"}}})
+					case "write_file":
+						files++
+						reply(t, w, request, map[string]any{"ok": true})
+					case "restart_play":
+						reply(t, w, request, map[string]any{"id": "a", "running": true})
+					case "persist_play", "stop_play", "destroy_play":
+						reply(t, w, request, map[string]any{"ok": true, "playId": "a"})
+					default:
+						t.Errorf("unexpected MCP tool %s", request.Params.Name)
+						w.WriteHeader(http.StatusBadRequest)
+					}
+				})
+				p.description.Lifecycle = lifecycle
+				spec := runtimeSpec()
+				spec.Options = json.RawMessage(fmt.Sprintf(`{"executor":%q}`, executor))
+				if _, err := p.Create(t.Context(), provider.CreateRequest{OperationID: "intent-1", Runner: spec}); err != nil {
+					t.Fatal(err)
+				}
+				if ready, err := p.Configure(t.Context(), "a", nil, spec); err != nil || !ready {
+					t.Fatalf("configuration did not exercise launcher and file upload: ready=%v error=%v", ready, err)
+				}
+				if healthy, err := p.Healthy(t.Context(), "a", nil, spec.Name); err != nil || !healthy {
+					t.Fatalf("health: %v %v", healthy, err)
+				}
+				if drained, err := p.Drain(t.Context(), "a", nil, spec.Name); err != nil || !drained {
+					t.Fatalf("drain: %v %v", drained, err)
+				}
+				operations := []func(context.Context, string) error{p.Destroy}
+				if lifecycle == provider.Retained {
+					operations = []func(context.Context, string) error{p.Persist, p.Stop, p.Resume}
+				}
+				for _, operation := range operations {
+					if err := operation(t.Context(), "a"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if commands < 6 || files != 1 || startup != 1 {
+					t.Fatal("payload audit did not exercise all command and file paths")
+				}
+			})
+		}
 	}
 }
 

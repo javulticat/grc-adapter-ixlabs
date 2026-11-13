@@ -5,12 +5,48 @@
 The command uses `provider.Serve` from the controller SDK to process one version 1
 JSON request from stdin and return one bounded JSON response on stdout. It emits
 only fixed diagnostic text on stderr for malformed input. Wire errors contain
-typed categories, retry timing, and explicit no-side-effect evidence, never raw
-HTTP bodies, provider command output, tokens, or remote configuration.
+typed categories, retry timing, explicit no-side-effect evidence, and optional
+public diagnostics, never raw HTTP bodies, provider command output, tokens, or
+remote configuration.
 JSON-RPC protocol rejections `-32600`, `-32601`, and `-32602` prove that dispatch
 did not occur and carry no-side-effect evidence. Tool failures, including quota
 text, do not establish that evidence; network failures and server errors during
 creation remain uncertain.
+
+Transport diagnostics name the actual failing MCP tool, such as
+`run_shell_command`, even when the controller operation is `configure`. The
+diagnostic includes the observed `http_status`, including HTTP 200 for JSON-RPC
+and tool-result failures; connection failures have no HTTP status. A verified
+numeric JSON-RPC error code becomes `JSONRPC_<signed integer>`. Missing, malformed,
+or uncorrelated codes are omitted.
+
+Adapter-side validation and result checks also return fixed operation and reason
+codes. A rejected runner specification reports `runtime` / `InvalidRunnerSpec`
+without an HTTP status. A successful MCP response whose command failed reports
+HTTP 200 and a stage plus its numeric exit code, for example:
+
+```text
+call=run_shell_command http_status=200 code=RunnerStartup_Exit20
+```
+
+Health, drain, image inspection/preparation, and configuration-directory failures
+use the same stage/exit format. Command timeouts and missing statuses report
+`CommandTimedOut` and `ExitStatusMissing`. Image-pull task failures identify
+`get_play_tasks` and include an exit code when available. Invalid inventory,
+unconfirmed lifecycle operations, and unconfirmed file writes have fixed reason
+codes as well. These codes contain no output, configured values, resource IDs, or
+remote messages. Existing pending results, error kinds, retry delays, and
+side-effect guarantees are preserved; a failed startup never proves no mutation
+occurred.
+
+Recognized HTTP 403 responses can carry fixed `CloudflareChallenge`,
+`CloudflareFirewallBlock`, or `Cloudflare1020` codes. Challenge detection uses
+`cf-mitigated: challenge`. Block-page detection is best effort: it requires
+Cloudflare proxy evidence and fixed recognizable page markers within a 32 KiB
+body limit. Proxy headers alone never prove a firewall block. Custom pages,
+oversized pages, and unreadable bodies fall back to the HTTP status. Body text,
+header values, and Ray IDs never enter the diagnostic. Diagnostic metadata does
+not change error categories, backoff, or side-effect evidence.
 
 MCP calls use stateless JSON-RPC `tools/call` with protocol `2025-11-25`, bearer
 authentication, `Accept: application/json, text/event-stream`, and matching
@@ -94,9 +130,14 @@ Runner tokens are not embedded in remote shell commands, init tasks, or image na
 
 Retained shell managers also mount an owned named Docker volume at the selected
 user's home. Its stable name derives from the runner owner and shell user, so
-manager and adapter revisions do not change the home volume. The adapter resolves
-the numeric UID/GID and canonical home from the selected image's `/etc/passwd`.
-The home must exist and be writable by that user. Docker populates an empty
+manager and adapter revisions do not change the home volume. A temporary,
+network-isolated, read-only Docker container runs as the selected `shell_user`
+with an overridden shell entry point. The probe removes host and image `HOME`
+overrides so Docker resolves the home for that account, then reads numeric UID/GID
+with `id` and verifies the canonical home. This avoids account-database paths in
+MCP commands that can trigger firewall blocks. The home must exist, and a separate
+probe with the home volume mounted verifies write access as the resolved UID/GID.
+Docker populates an empty
 volume from the image's home directory when mounting it. Existing nonempty
 volumes keep their contents across manager recreation. If a job or operator
 empties the entire home, Docker can populate it with image defaults again on the
@@ -135,6 +176,8 @@ the provider created the host and installed its startup files.
 
 Inspect bootstrap task details and manager logs directly in the provider console;
 those diagnostic bodies are deliberately absent from the controller protocol.
+Use the safe MCP tool/status/code in controller status and logs to identify the
+failing remote call before inspecting private provider details.
 If creation becomes uncertain, stop the controller and follow its `resolve-create`
 procedure using an independently verified resource ID or verified absence. In the
 provider console, inspect the ownership file on each candidate host. Match the

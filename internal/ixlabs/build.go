@@ -13,7 +13,7 @@ import (
 	"github.com/javulticat/grc-adapter-ixlabs/internal/buildmetadata"
 )
 
-const packageVersion = "v0.1.0"
+const packageVersion = "v0.1.1"
 
 var buildRevision string
 
