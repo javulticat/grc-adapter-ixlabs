@@ -1,0 +1,16 @@
+/.env
+/.env.*
+!/.env.example
+/reference/
+/bin/
+/coverage.out
+/controller.json
+/go.work
+/go.work.sum
+/.claude/*
+/.codex/*
+/.agents/*
+/.DS_Store
+*.key
+*.pem
+*service-account*.json

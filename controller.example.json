@@ -1,0 +1,34 @@
+{
+  "controller_id": "runner-controller",
+  "gitlab_url": "https://gitlab.com",
+  "project_ids": [123],
+  "providers": {
+    "labs": {
+      "identity": "github:REPLACE_PROFILE_ID",
+      "lifecycle": "disposable",
+      "command_env": "IXLABS_ADAPTER_COMMAND",
+      "environment": {
+        "ADAPTER_TOKEN": "ADAPTER_TOKEN",
+        "ADAPTER_ACCOUNT_ID": "ADAPTER_ACCOUNT_ID",
+        "ADAPTER_LIFECYCLE": "ADAPTER_LIFECYCLE",
+        "ADAPTER_ENDPOINT": "ADAPTER_ENDPOINT",
+        "ADAPTER_PROTOCOL_VERSION": "ADAPTER_PROTOCOL_VERSION"
+      },
+      "max_running": 1,
+      "revision": "1"
+    }
+  },
+  "pools": [
+    {
+      "name": "linux",
+      "provider": "labs",
+      "tags": ["linux", "docker"],
+      "max_instances": 1,
+      "jobs_per_instance": 1,
+      "runner_token_env": "GITLAB_RUNNER_LINUX_TOKEN",
+      "runner_id": 1001,
+      "options": {"playground": "docker", "machine": "docker-01"}
+    }
+  ],
+  "runner": {"executor": "docker"}
+}
