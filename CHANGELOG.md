@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.1.2 — 2026-11-15
+
+- Resolve retained runner image tags with registry manifest `HEAD` checks before
+  startup. Compare local repository digests and pull changed images by digest
+  through the existing bounded worker before launching. Keep the local tag
+  current without interrupting running managers or changing digest-pinned images.
+- Skip image downloads and Docker Hub pull quota consumption for unchanged tags.
+  Preserve cached startup when registry checks or refresh pulls fail, with fixed
+  diagnostics through the existing provider protocol.
+- Keep registry digest checks anonymous, including public registry token
+  exchanges, without reading Docker credentials or running credential helpers.
+- Remove recorded replaced images after manager startup when no container or
+  remaining tag uses them. Retain deferred image IDs for later starts, protect
+  cached fallback images, and report cleanup failures through fixed diagnostics.
+- Document registry access, cached startup, and next-start refresh behavior, and
+  update adapter version declarations to v0.1.2. Keep the independently pinned
+  controller SDK and controller base image at v0.1.1.
+
 ## v0.1.1 — 2026-11-13
 
 - Resolve retained shell users and canonical homes through Docker's selected-image

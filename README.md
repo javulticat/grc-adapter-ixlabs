@@ -120,6 +120,27 @@ existing initialization task with `image_pull_task`. That template must contain
 Docker Engine and the selected image on the configured machine. No personal
 playground or image is hardcoded.
 
+At each retained manager start, a tagged `runner.image` is checked against the
+registry with a manifest `HEAD` request. An unchanged digest downloads no image
+and consumes no Docker Hub pull quota. A changed digest uses the same detached
+pull worker before configuration and launch, updates the local tag, and launches
+the verified local image ID. A running manager is never refreshed or interrupted;
+updates apply at its next start. Digest-pinned references skip the registry check,
+and disposable bootstrap keeps its normal pull behavior.
+
+Registry checks use anonymous HTTPS access from the adapter host, including
+anonymous token exchanges for public images. They do not read Docker credentials
+or run credential helpers. The playground performs image downloads. A private or
+unreachable registry reports a refresh failure and permits startup on an available
+cached image. The next configure request confirms the running manager. Docker
+inspection and ownership failures still block startup.
+
+After the new manager starts, cleanup removes recorded previous image IDs that
+have no running or stopped containers and no remaining local tags. Images still
+in use are kept for another cleanup attempt at a later start. Cleanup errors use
+the existing diagnostics and preserve the pending image IDs for retry. See
+[runtime and recovery details](docs/runtime.md).
+
 The controller's opaque `runner` object becomes `RunnerSpec.Options`:
 
 | Key | Default |

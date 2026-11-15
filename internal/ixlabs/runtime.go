@@ -185,7 +185,7 @@ exit 0`))
 		}
 	}
 	if code == 10 {
-		code, err = p.command(ctx, id, options.Machine, imagePreparationCommand(runtime.Image))
+		code, err = p.command(ctx, id, options.Machine, imagePreparationCommand(runtime.Image, runtime.Image))
 		if err != nil {
 			return false, err
 		}
@@ -193,6 +193,28 @@ exit 0`))
 			return false, nil
 		}
 		if code != 0 {
+			return false, toolExitError("run_shell_command", "RunnerImagePreparation", code, "runner image preparation failed; inspect the provider resource")
+		}
+	}
+	refreshImage := p.description.Lifecycle == provider.Retained && !strings.Contains(runtime.Image, "@")
+	var refreshErr error
+	if refreshImage {
+		target, failure := p.resolveImage(ctx, runtime.Image)
+		if failure != nil {
+			target = runtime.Image
+			refreshErr = failure
+		}
+		code, err = p.command(ctx, id, options.Machine, imagePreparationCommand(runtime.Image, target))
+		if err != nil {
+			return false, err
+		}
+		switch code {
+		case 0:
+		case 10:
+			return false, refreshErr
+		case 30:
+			refreshErr = toolExitError("run_shell_command", "RunnerImageRefresh", code, "runner started with its cached image after an image refresh failed; inspect the provider resource")
+		default:
 			return false, toolExitError("run_shell_command", "RunnerImagePreparation", code, "runner image preparation failed; inspect the provider resource")
 		}
 	}
@@ -217,10 +239,30 @@ exit 0`))
 	if code != 0 {
 		return false, toolExitError("run_shell_command", "RunnerStartup", code, "runner startup failed; inspect the provider resource")
 	}
+	if refreshImage {
+		code, err = p.command(ctx, id, options.Machine, imageCleanupCommand(runtime.Image))
+		if err != nil {
+			return false, err
+		}
+		if code != 0 {
+			return false, toolExitError("run_shell_command", "RunnerImageCleanup", code, "runner started but replaced image cleanup failed; inspect the provider resource")
+		}
+	}
+	if refreshErr != nil {
+		return false, refreshErr
+	}
 	return true, nil
 }
 
-const imageAvailabilityScript = `image_available() {
+const imageIdentityScript = `valid_image_id() {
+  case "$1" in sha256:*) ;; *) return 1 ;; esac
+  HASH=${1#sha256:}
+  test "${#HASH}" = 64 || return 1
+  case "$HASH" in *[!0-9a-f]*) return 1 ;; esac
+}
+`
+
+const imageAvailabilityScript = imageIdentityScript + `image_available() {
   if docker image inspect "$IMAGE" >/dev/null 2>&1; then return 0; fi
   REFERENCE=$IMAGE
   case "$IMAGE" in
@@ -229,6 +271,16 @@ const imageAvailabilityScript = `image_available() {
   esac
   IMAGES=$(docker image ls --all --quiet --filter "reference=$REFERENCE") || return 20
   if [ -n "$IMAGES" ]; then return 20; fi
+  return 10
+}
+image_prepared() {
+  if image_available; then :; else return $?; fi
+  if [ "$TARGET" = "$IMAGE" ]; then return 0; fi
+  LOCAL_DIGESTS=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE") || return 20
+  case "
+$LOCAL_DIGESTS
+" in *"@${TARGET##*@}
+"*) return 0 ;; esac
   return 10
 }
 `
@@ -240,40 +292,72 @@ func imageAvailabilityCommand(image string) string {
 const imagePullWorker = `set -eu
 IMAGE=$1
 DIRECTORY=$2
-` + imageAvailabilityScript + `if image_available; then
+TARGET=${3:-$IMAGE}
+CANDIDATES=${4:-$DIRECTORY/obsolete-images}
+` + imageAvailabilityScript + `rm -f "$DIRECTORY/failed" "$DIRECTORY/complete"
+if image_prepared; then
   : > "$DIRECTORY/complete"
   exit 0
 else
   STATUS=$?
-  if [ "$STATUS" != 10 ]; then exit 20; fi
+  if [ "$STATUS" != 10 ]; then : > "$DIRECTORY/failed"; exit 0; fi
 fi
-rm -f "$DIRECTORY/failed" "$DIRECTORY/complete"
-if timeout 240 docker pull "$IMAGE" > "$DIRECTORY/output" 2>&1 && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+if [ "$TARGET" != "$IMAGE" ]; then
+  if image_available; then
+    if PREVIOUS_IMAGE=$(docker image inspect -f '{{.Id}}' "$IMAGE") &&
+       valid_image_id "$PREVIOUS_IMAGE" &&
+       mkdir -p "$CANDIDATES" && chmod 700 "$CANDIDATES" &&
+       : > "$CANDIDATES/$PREVIOUS_IMAGE"; then :; else
+      : > "$DIRECTORY/failed"
+      exit 0
+    fi
+  else
+    STATUS=$?
+    if [ "$STATUS" != 10 ]; then : > "$DIRECTORY/failed"; exit 0; fi
+  fi
+fi
+if timeout 240 docker pull "$TARGET" > "$DIRECTORY/output" 2>&1 &&
+   { [ "$TARGET" = "$IMAGE" ] || docker tag "$TARGET" "$IMAGE" >> "$DIRECTORY/output" 2>&1; } &&
+   image_prepared; then
   : > "$DIRECTORY/complete"
 else
   : > "$DIRECTORY/failed"
 fi
 `
 
-func imagePreparationCommand(image string) string {
+func imagePullDirectory(image string) string {
 	digest := sha256.Sum256([]byte(image))
-	directory := fmt.Sprintf("/opt/gitlab-runner-controller/image-pulls/%x", digest)
+	return fmt.Sprintf("/opt/gitlab-runner-controller/image-pulls/%x", digest)
+}
+
+func imagePreparationCommand(image, target string) string {
+	directory := imagePullDirectory(image)
+	lock := directory + "/lock"
+	candidates := directory + "/obsolete-images"
+	if target != image {
+		digest := sha256.Sum256([]byte(target))
+		directory += fmt.Sprintf("/%x", digest)
+	}
 	return fmt.Sprintf(`set -eu
 umask 077
 IMAGE=%s
+TARGET=%s
 DIRECTORY=%s
-%sif image_available; then exit 0; else STATUS=$?; fi
-if [ "$STATUS" != 10 ]; then exit 20; fi
-command -v nohup >/dev/null
+%scommand -v nohup >/dev/null
 command -v flock >/dev/null
 command -v timeout >/dev/null
 mkdir -p "$DIRECTORY"
 chmod 700 "$DIRECTORY"
 FAILED=0
-if [ -f "$DIRECTORY/failed" ]; then FAILED=1; fi
-exec 9>"$DIRECTORY/lock"
+exec 9>%s
 if flock -n -E 10 9; then
-  nohup sh -c %s pull "$IMAGE" "$DIRECTORY" 9>&9 </dev/null >/dev/null 2>&1 &
+  if image_prepared; then exit 0; else STATUS=$?; fi
+  if [ "$STATUS" != 10 ]; then exit 20; fi
+  if [ -f "$DIRECTORY/failed" ]; then
+    if [ "$TARGET" != "$IMAGE" ]; then rm "$DIRECTORY/failed"; exit 30; fi
+    FAILED=1
+  fi
+  nohup sh -c %s pull "$IMAGE" "$DIRECTORY" "$TARGET" %s 9>&9 </dev/null >/dev/null 2>&1 &
   if [ "$FAILED" = 1 ]; then exit 20; fi
   exit 10
 else
@@ -281,7 +365,58 @@ else
   if [ "$STATUS" = 10 ]; then exit 10; fi
   exit 20
 fi
-`, quote(image), quote(directory), imageAvailabilityScript, quote(imagePullWorker))
+`, quote(image), quote(target), quote(directory), imageAvailabilityScript, quote(lock), quote(imagePullWorker), quote(candidates))
+}
+
+func imageCleanupCommand(image string) string {
+	return "set -eu\numask 077\nIMAGE=" + quote(image) + "\nDIRECTORY=" + quote(imagePullDirectory(image)) + "\n" + imageIdentityScript + `CANDIDATES="$DIRECTORY/obsolete-images"
+if [ ! -d "$CANDIDATES" ]; then exit 0; fi
+exec 9>"$DIRECTORY/lock"
+flock -n -E 10 9
+CURRENT_IMAGE=$(docker image inspect -f '{{.Id}}' "$IMAGE") || exit 20
+valid_image_id "$CURRENT_IMAGE" || exit 20
+image_removed() {
+  if docker image inspect "$PREVIOUS_IMAGE" >/dev/null 2>&1; then return 10; fi
+  IMAGES=$(docker image ls --all --quiet --no-trunc) || return 20
+  case "
+$IMAGES
+" in *"
+$PREVIOUS_IMAGE
+"*) return 20 ;; esac
+}
+for CANDIDATE in "$CANDIDATES"/*; do
+  if [ ! -e "$CANDIDATE" ]; then continue; fi
+  test -f "$CANDIDATE" || exit 20
+  PREVIOUS_IMAGE=${CANDIDATE##*/}
+  valid_image_id "$PREVIOUS_IMAGE" || exit 20
+  if [ "$PREVIOUS_IMAGE" = "$CURRENT_IMAGE" ]; then continue; fi
+  if TAGS=$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$PREVIOUS_IMAGE"); then
+    if [ -n "$TAGS" ]; then continue; fi
+  else
+    if image_removed; then :; else exit 20; fi
+    rm "$CANDIDATE"
+    continue
+  fi
+  CONTAINERS=$(docker ps -aq --filter "ancestor=$PREVIOUS_IMAGE") || exit 20
+  if [ -n "$CONTAINERS" ]; then continue; fi
+  DIGESTS=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$PREVIOUS_IMAGE") || exit 20
+  if [ -n "$DIGESTS" ]; then
+    while IFS= read -r REFERENCE; do
+      docker image rm --no-prune "$REFERENCE" > "$DIRECTORY/cleanup-output" 2>&1 || exit 20
+    done <<DIGESTS
+$DIGESTS
+DIGESTS
+  else
+    docker image rm --no-prune "$PREVIOUS_IMAGE" > "$DIRECTORY/cleanup-output" 2>&1 || exit 20
+  fi
+  if image_removed; then
+    rm "$CANDIDATE"
+  else
+    STATUS=$?
+    if [ "$STATUS" != 10 ]; then exit 20; fi
+  fi
+done
+`
 }
 
 const shellHomeAccountScript = `set -eu
@@ -372,7 +507,8 @@ if [ -n "$CONTAINER" ]; then
   test "$(docker inspect -f '{{index .Config.Labels "org.gitlab-runner-controller.owner"}}' "$CONTAINER")" = "$OWNER"
   test "$(docker inspect -f '{{.State.Running}}' "$CONTAINER")" != true
 fi
-docker image inspect "$IMAGE" >/dev/null
+IMAGE=$(docker image inspect -f '{{.Id}}' "$IMAGE")
+test -n "$IMAGE"
 @HOME_SCRIPT@if [ -n "$CONTAINER" ]; then docker rm "$CONTAINER" >/dev/null; fi
 set -- docker run -d --name gitlab-runner-controller --user 0:0 --restart no \
   --stop-signal SIGQUIT --stop-timeout 1800 \

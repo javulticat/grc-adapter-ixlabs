@@ -130,7 +130,7 @@ func TestExecutableProtocolAndLocalCheck(t *testing.T) {
 	if response.ID != request.ID || response.Operation != "list" || response.Error != nil || response.Complete == nil || !*response.Complete || response.Resources == nil || len(response.Resources) != 0 || !response.Description.AbsenceConfirmsDestroy {
 		t.Fatalf("protocol response: %+v", response)
 	}
-	if !strings.HasPrefix(response.Description.Revision, "v0.1.1+") || !strings.HasSuffix(response.Description.Revision, ".sdk.v0.1.1") {
+	if !strings.HasPrefix(response.Description.Revision, "v0.1.2+") || !strings.HasSuffix(response.Description.Revision, ".sdk.v0.1.1") {
 		t.Fatal("subprocess reported an incorrect adapter or SDK version")
 	}
 	if strings.Join(calls, ",") != "get_my_profile,list_plays" {

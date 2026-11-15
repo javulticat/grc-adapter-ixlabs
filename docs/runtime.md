@@ -39,6 +39,19 @@ remote messages. Existing pending results, error kinds, retry delays, and
 side-effect guarantees are preserved; a failed startup never proves no mutation
 occurred.
 
+Retained tagged-image checks also report fixed diagnostics. A registry failure
+reports `registry_head` / `RunnerImageRefreshFailed`, with an HTTP status when
+available. A failed detached refresh reports
+`run_shell_command` / `RunnerImageRefresh_Exit30`. If the cached image remains
+usable, the adapter starts the runner before returning that transient diagnostic.
+The configure response remains unready because the protocol attaches diagnostics
+to errors; the next configure request confirms the running manager without
+another registry check. Cleanup failures after startup report
+`run_shell_command` / `RunnerImageCleanup_Exit<N>` and retain the pending image
+IDs for a later start. A launch failure takes precedence over refresh and cleanup
+diagnostics. No registry response body, URL, credential, or image reference enters
+these errors.
+
 Recognized HTTP 403 responses can carry fixed `CloudflareChallenge`,
 `CloudflareFirewallBlock`, or `Cloudflare1020` codes. Challenge detection uses
 `cf-mitigated: challenge`. Block-page detection is best effort: it requires
@@ -90,7 +103,7 @@ safe creation retry.
 ## Bootstrap and drain
 
 The selected Docker playground must expose Docker Engine on the configured
-machine. A token-free creation init task pulls the pinned official runner image.
+machine. A token-free creation init task pulls the selected runner image.
 Configure first verifies the exact selected image locally. If it is already
 available, configuration and launch can proceed without creation task history,
 including after a retained playground restarts. A failed image inspection requires
@@ -115,6 +128,54 @@ startup. Failed attempts report an error while starting another bounded attempt.
 This also prepares image changes on retained resources whose original creation
 task pulled a previous image. The existing stopped manager remains intact while
 preparation is pending; the launcher uses the new selected image after verification.
+
+For retained managers using a tag, including an implicit `latest`, startup also
+resolves the tag's current manifest digest from the adapter host. Checks are
+anonymous, including standard anonymous Bearer token exchanges for public images.
+The adapter does not read Docker configuration or execute credential helpers.
+Private registries that require credentials report refresh failure and permit
+cached startup. Registry checks require HTTPS, including token endpoints, and
+never downgrade to HTTP. The check has a ten-second deadline within the
+operation's deadline.
+
+The client requests manifests only with `HEAD`; it never falls back to a manifest
+`GET`. It accepts both image and multi-platform index manifests and compares the
+returned digest with the local image's `RepoDigests`, rather than its unrelated
+configuration ID. Unchanged tags need no image download or pull. Docker documents
+that [manifest HEAD checks do not consume its pull limit](https://docs.docker.com/docker-hub/usage/pulls/#view-pull-rate-and-limit).
+
+A changed or unrecorded local digest starts the detached worker with the resolved
+digest, so a later tag change cannot alter the download. The worker updates the
+configured local tag after pulling, then verifies its recorded digest. Per-digest
+completion and failure markers share a per-image lock to serialize workers even
+if the tag moves while a pull is pending. Configuration stays pending until the
+image is verified, and the launcher captures its local image ID for all probes
+and launch. A matching digest from another repository remains usable without
+another pull. No image refresh runs for an already running manager, even when a
+newer image is available.
+Digest-pinned references, including `tag@digest`, skip this check entirely.
+
+Before pulling a replacement, the worker records the previous local image ID
+under the configured image's private `obsolete-images/` directory. After the
+new manager starts and the old manager container has been removed, cleanup uses
+the same per-image lock to remove those recorded images. An image is preserved
+while any running or stopped container uses it, another local tag keeps it, or
+it remains the current cached image. Deferred IDs survive restarts and are
+retried at later manager starts, including after additional tag updates.
+Docker removal uses `--no-prune` without force; a concurrent container creation
+can therefore prevent deletion. Cleanup removes repository digest references
+when available and confirms the image ID is absent before clearing its record.
+Successful untagging alone does not establish deletion. Lookup and removal
+failures report a fixed diagnostic and keep the ID for retry. Cleanup targets recorded replaced images;
+it leaves unrelated images and retained home volumes intact.
+
+If registry resolution or the detached refresh fails, an available cached image
+can still start and the configure result reports the diagnostic described above.
+The failed refresh does not leave a replacement pull running alongside that
+fallback. A future manager start retries freshness checks. Docker daemon,
+inspection, ownership, and retained home compatibility failures still block
+startup. If no cached image exists, normal bootstrap and pull readiness apply;
+a registry failure cannot manufacture readiness.
 
 Remote commands run as root because they create a private configuration directory
 and operate Docker. A failed `docker ps` or `docker inspect` stops the shell before

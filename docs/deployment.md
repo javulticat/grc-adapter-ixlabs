@@ -33,6 +33,12 @@ Image labels identify the adapter's source, URL, description, and version.
 Commit-revision and creation-time labels are empty for source builds. The
 adapter's implementation revision reports its source fingerprint and SDK version.
 
+Retained runners with tagged images also require HTTPS registry access from the
+adapter host for anonymous digest checks. The adapter does not use Docker
+credential files or helpers. Image downloads run on the playground's Docker
+host. Private or unreachable registries permit cached startup and report the
+refresh failure through the existing diagnostics.
+
 Make and Docker embed the same adapter source digest and SDK module version in
 the reported adapter revision. The source digest covers the adapter's module
 records and non-test Go source. It does not require `.git` or the SDK's source

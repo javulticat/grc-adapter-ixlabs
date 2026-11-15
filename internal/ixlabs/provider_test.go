@@ -178,7 +178,7 @@ func TestInvalidInventoryAndAcknowledgmentsFailClosed(t *testing.T) {
 }
 
 func runtimeSpec() provider.RunnerSpec {
-	return provider.RunnerSpec{Name: "controller/linux/0", GitLabURL: "https://gitlab.example.com/subpath", Token: "glrt-test-secret", Options: json.RawMessage(`{"image":"gitlab/gitlab-runner:test","executor":"docker","job_image":"alpine:test","shell_user":"gitlab-runner"}`), Jobs: 3, Revision: "test-revision"}
+	return provider.RunnerSpec{Name: "controller/linux/0", GitLabURL: "https://gitlab.example.com/subpath", Token: "glrt-test-secret", Options: json.RawMessage(`{"image":"gitlab/gitlab-runner:test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executor":"docker","job_image":"alpine:test","shell_user":"gitlab-runner"}`), Jobs: 3, Revision: "test-revision"}
 }
 
 func TestRunnerConfigurationAndStartupKeepTokenOutOfCommands(t *testing.T) {
@@ -334,7 +334,7 @@ func TestGeneratedShellIsValidAndEscapesOperatorValues(t *testing.T) {
 	spec := runtimeSpec()
 	options, _ := runtimeOptions(spec.Options)
 	options.Image = "image:'; touch /tmp/should-not-exist; '"
-	for _, script := range []string{launcher(spec, options, provider.Retained), imagePreparationCommand(options.Image), inspectCommand(spec.Name, 10, `exit 10`)} {
+	for _, script := range []string{launcher(spec, options, provider.Retained), imagePreparationCommand(options.Image, options.Image), inspectCommand(spec.Name, 10, `exit 10`)} {
 		command := exec.Command("sh", "-n")
 		command.Stdin = strings.NewReader(script)
 		if result, err := command.CombinedOutput(); err != nil {

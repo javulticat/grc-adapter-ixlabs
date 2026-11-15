@@ -55,7 +55,7 @@ jq -e '
   .["org.opencontainers.image.source"] == "https://github.com/javulticat/grc-adapter-ixlabs" and
   .["org.opencontainers.image.url"] == "https://github.com/javulticat/grc-adapter-ixlabs" and
   .["org.opencontainers.image.description"] == "GitLab Runner Controller bundled with the iximiuz Labs hosting adapter" and
-  .["org.opencontainers.image.version"] == "v0.1.1" and
+  .["org.opencontainers.image.version"] == "v0.1.2" and
   .["org.opencontainers.image.revision"] == "" and
   .["org.opencontainers.image.created"] == ""
 ' "$smoke_dir/labels.json" >/dev/null

@@ -35,7 +35,17 @@ case "$COMMAND" in
   image)
     test "$1" = inspect
     test ! -f "$FIXTURE/image-failed"
-    if [ "$2" = -f ] && [ -f "$FIXTURE/image-volumes" ]; then cat "$FIXTURE/image-volumes"; fi ;;
+    for ARGUMENT in "$@"; do
+      if [ -f "$FIXTURE/missing-image-reference" ] && [ "$ARGUMENT" = "$(cat "$FIXTURE/missing-image-reference")" ]; then exit 1; fi
+    done
+    if [ "$2" = -f ]; then
+      case "$3" in
+        '{{.Id}}') cat "$FIXTURE/image-id" ;;
+        *RepoDigests*) cat "$FIXTURE/image-digests" ;;
+        *Config.Volumes*) if [ -f "$FIXTURE/image-volumes" ]; then cat "$FIXTURE/image-volumes"; fi ;;
+        *) exit 99 ;;
+      esac
+    fi ;;
   volume)
     SUBCOMMAND=$1
     shift
@@ -132,6 +142,7 @@ func newShellHomeFixture(t *testing.T) *shellHomeFixture {
 	f.write(t, "running", "false")
 	f.write(t, "mounts", "")
 	f.write(t, "account", "1001:1002:"+f.home)
+	f.write(t, "image-id", "sha256:"+strings.Repeat("a", 64))
 	if err := os.Mkdir(filepath.Join(f.directory, "config"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -171,12 +182,33 @@ func (f *shellHomeFixture) run(t *testing.T, lifecycle provider.Lifecycle) error
 	t.Helper()
 	script := strings.ReplaceAll(launcher(f.spec, f.options, lifecycle), "/opt/gitlab-runner-controller/config", filepath.Join(f.directory, "config"))
 	command := exec.Command("sh", "-c", script)
-	command.Env = append(os.Environ(), "PATH="+f.directory+":/usr/bin:/bin", "FIXTURE="+f.directory, "HOME_VOLUME="+shellHomeVolume(f.spec.Name, f.options.ShellUser), "SHELL_HOME="+f.home, "EXPECTED_SHELL_USER="+f.options.ShellUser, "EXPECTED_IMAGE="+f.options.Image)
+	command.Env = append(os.Environ(), "PATH="+f.directory+":/usr/bin:/bin", "FIXTURE="+f.directory, "HOME_VOLUME="+shellHomeVolume(f.spec.Name, f.options.ShellUser), "SHELL_HOME="+f.home, "EXPECTED_SHELL_USER="+f.options.ShellUser, "EXPECTED_IMAGE="+f.read(t, "image-id"))
 	output, err := command.CombinedOutput()
 	if len(output) != 0 {
 		t.Logf("launcher output: %s", output)
 	}
 	return err
+}
+
+func TestMatchingDigestFromAnotherRepositoryLaunchesTheLocalImageID(t *testing.T) {
+	f := newShellHomeFixture(t)
+	f.options.Image = "registry.example.test/team/runner:lts"
+	target := "registry.example.test/team/runner@" + registryDigest
+	f.write(t, "image-digests", "mirror.example.test/preloaded/runner@"+registryDigest)
+	f.write(t, "missing-image-reference", target)
+	script := "set -eu\nIMAGE=" + quote(f.options.Image) + "\nTARGET=" + quote(target) + "\n" + imageAvailabilityScript + "image_prepared\n"
+	command := exec.Command("sh", "-c", script)
+	command.Env = []string{"PATH=" + f.directory + ":/usr/bin:/bin", "FIXTURE=" + f.directory}
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("matching digest was not ready: %v %s", err, output)
+	}
+	if err := f.run(t, provider.Retained); err != nil {
+		t.Fatalf("preloaded image launch: %v", err)
+	}
+	arguments := f.read(t, "launch-args")
+	if !strings.Contains(arguments, "\n"+f.read(t, "image-id")+"\n") || strings.Contains(arguments, target) || strings.Contains(f.read(t, "calls"), "pull ") {
+		t.Fatal("matching digest was pulled again or launched through an unavailable repository reference")
+	}
 }
 
 func TestRetainedShellHomeSurvivesManagerRecreationAndResume(t *testing.T) {
