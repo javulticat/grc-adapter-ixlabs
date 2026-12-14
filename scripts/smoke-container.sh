@@ -46,7 +46,7 @@ for _ in {1..50}; do
   sleep 0.1
 done
 test "$healthy" = true
-test "$(docker exec "$container" /usr/local/bin/gitlab-runner-controller version)" = v0.1.1
+test "$(docker exec "$container" /usr/local/bin/gitlab-runner-controller version)" = v0.2.0
 test "$(docker inspect -f '{{.Config.User}}' "$container")" = 65532:65532
 test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$container")" = true
 test "$(docker inspect -f '{{index .HostConfig.Tmpfs "/data"}}' "$container")" = rw,noexec,nosuid,nodev,size=16777216,uid=65532,gid=65532,mode=0700
@@ -55,7 +55,7 @@ jq -e '
   .["org.opencontainers.image.source"] == "https://github.com/javulticat/grc-adapter-ixlabs" and
   .["org.opencontainers.image.url"] == "https://github.com/javulticat/grc-adapter-ixlabs" and
   .["org.opencontainers.image.description"] == "GitLab Runner Controller bundled with the iximiuz Labs hosting adapter" and
-  .["org.opencontainers.image.version"] == "v0.1.2" and
+  .["org.opencontainers.image.version"] == "v0.1.3" and
   .["org.opencontainers.image.revision"] == "" and
   .["org.opencontainers.image.created"] == ""
 ' "$smoke_dir/labels.json" >/dev/null

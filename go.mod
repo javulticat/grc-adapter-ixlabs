@@ -1,10 +1,10 @@
 module github.com/javulticat/grc-adapter-ixlabs
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/distribution/reference v0.6.0
-	github.com/javulticat/gitlab-runner-controller v0.1.1
+	github.com/javulticat/gitlab-runner-controller v0.2.0
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/pelletier/go-toml/v2 v2.4.3
 	golang.org/x/mod v0.42.0

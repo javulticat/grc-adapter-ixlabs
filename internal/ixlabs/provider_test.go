@@ -181,6 +181,22 @@ func runtimeSpec() provider.RunnerSpec {
 	return provider.RunnerSpec{Name: "controller/linux/0", GitLabURL: "https://gitlab.example.com/subpath", Token: "glrt-test-secret", Options: json.RawMessage(`{"image":"gitlab/gitlab-runner:test@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executor":"docker","job_image":"alpine:test","shell_user":"gitlab-runner"}`), Jobs: 3, Revision: "test-revision"}
 }
 
+func TestRuntimeOptionsNullImageUsesDefault(t *testing.T) {
+	want, err := runtimeOptions(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const jobImage = "alpine:test"
+	want.JobImage = jobImage
+	got, err := runtimeOptions(json.RawMessage(`{"image":null,"job_image":"` + jobImage + `"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("runtime options = %+v, want %+v", got, want)
+	}
+}
+
 func TestRunnerConfigurationAndStartupKeepTokenOutOfCommands(t *testing.T) {
 	commands, written := []string{}, ""
 	commandCalls := 0

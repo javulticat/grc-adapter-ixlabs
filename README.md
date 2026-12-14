@@ -141,7 +141,13 @@ in use are kept for another cleanup attempt at a later start. Cleanup errors use
 the existing diagnostics and preserve the pending image IDs for retry. See
 [runtime and recovery details](docs/runtime.md).
 
-The controller's opaque `runner` object becomes `RunnerSpec.Options`:
+Set a top-level `runner` object for settings shared by all pools. To use a
+different runner manager image in a pool, set `runner.image` on that pool. The
+controller merges `runner` by top-level key and sends each pool's effective
+settings in `RunnerSpec.Options`. Omitted pool keys inherit shared values. To use
+the adapter default for a key even when a shared value exists, set that key to
+`null` in the pool's `runner` object. Keys omitted at both levels also use the
+adapter defaults below.
 
 | Key | Default |
 | --- | --- |

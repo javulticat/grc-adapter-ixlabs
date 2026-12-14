@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.3 — 2026-12-13
+
+- Build against the published GitLab Runner Controller v0.2.0 SDK and bundle the
+  digest-pinned v0.2.0 controller image.
+- Pin Go 1.27.5 for builds and CI vulnerability checks.
+- Document per-pool runner settings and cover adapter defaults for `null` runner
+  options with a regression test.
+
 ## v0.1.2 — 2026-11-15
 
 - Resolve retained runner image tags with registry manifest `HEAD` checks before
